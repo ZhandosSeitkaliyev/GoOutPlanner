@@ -1,0 +1,24 @@
+# Локальная база для разработки. На проде — Supabase.
+# Порт 5462, потому что 5432/5442/5452 заняты другими проектами на этой машине.
+name: gooutplanner
+
+services:
+  db:
+    image: postgres:17
+    container_name: gooutplanner-db
+    environment:
+      POSTGRES_USER: goout
+      POSTGRES_PASSWORD: goout_local
+      POSTGRES_DB: goout
+    ports:
+      - "127.0.0.1:5462:5432"
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U goout -d goout"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  db_data:

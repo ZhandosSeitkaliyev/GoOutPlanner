@@ -1,0 +1,194 @@
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum ActivityType {
+  astro
+  hike
+  fishing
+  camping
+  other
+
+  @@map("activity_type")
+}
+
+enum EventStatus {
+  active
+  archived
+
+  @@map("event_status")
+}
+
+enum ParticipantRole {
+  organizer
+  member
+
+  @@map("participant_role")
+}
+
+/// Физическая готовность вещи. Кто за неё отвечает — отдельно, в assignments.
+enum ItemStatus {
+  needed
+  bought
+  packed
+  ready
+
+  @@map("item_status")
+}
+
+/// Откуда взялся пункт: пользователь должен видеть происхождение.
+enum ItemSource {
+  manual
+  chat
+  ai
+  personal_memory
+
+  @@map("item_source")
+}
+
+enum AssignmentStatus {
+  proposed
+  confirmed
+  declined
+
+  @@map("assignment_status")
+}
+
+model User {
+  id         String   @id @default(uuid(7)) @db.Uuid
+  telegramId BigInt   @unique @map("telegram_id")
+  username   String?
+  firstName  String   @map("first_name")
+  lastName   String?  @map("last_name")
+  language   String?
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt  DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdEvents       Event[]
+  participations      Participant[]
+  proposedItems       Item[]
+  assignments         Assignment[]  @relation("assignee")
+  proposedAssignments Assignment[]  @relation("proposer")
+  auditEntries        AuditLog[]
+
+  @@map("users")
+}
+
+model Event {
+  id             String       @id @default(uuid(7)) @db.Uuid
+  /// Меняется, когда группа Telegram превращается в супергруппу.
+  telegramChatId BigInt       @map("telegram_chat_id")
+  title          String
+  activity       ActivityType @default(other)
+  status         EventStatus  @default(active)
+  startsAt       DateTime?    @map("starts_at") @db.Timestamptz(3)
+  location       String?
+  createdById    String       @map("created_by_id") @db.Uuid
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  createdBy    User          @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  participants Participant[]
+  items        Item[]
+  auditEntries AuditLog[]
+
+  @@index([telegramChatId, status])
+  @@map("events")
+}
+
+model Participant {
+  eventId  String          @map("event_id") @db.Uuid
+  userId   String          @map("user_id") @db.Uuid
+  role     ParticipantRole @default(member)
+  joinedAt DateTime        @default(now()) @map("joined_at") @db.Timestamptz(3)
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, userId])
+  @@index([userId])
+  @@map("participants")
+}
+
+model Item {
+  id              String     @id @default(uuid(7)) @db.Uuid
+  eventId         String     @map("event_id") @db.Uuid
+  title           String
+  category        String?
+  quantity        Decimal?   @db.Decimal(10, 2)
+  unit            String?
+  status          ItemStatus @default(needed)
+  source          ItemSource @default(manual)
+  /// Цитата, на основании которой появился пункт.
+  sourceText      String?    @map("source_text")
+  sourceMessageId BigInt?    @map("source_message_id")
+  proposedById    String     @map("proposed_by_id") @db.Uuid
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  event       Event        @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  proposedBy  User         @relation(fields: [proposedById], references: [id], onDelete: Restrict)
+  assignments Assignment[]
+
+  @@index([eventId, status])
+  @@map("items")
+}
+
+/// Ответственных может быть несколько, у каждого своя доля количества.
+/// Подтвердить может только реальный пользователь (CHECK в миграции).
+model Assignment {
+  id            String           @id @default(uuid(7)) @db.Uuid
+  itemId        String           @map("item_id") @db.Uuid
+  /// Пусто, пока человека знаем только по имени из переписки.
+  userId        String?          @map("user_id") @db.Uuid
+  candidateName String?          @map("candidate_name")
+  proposedById  String           @map("proposed_by_id") @db.Uuid
+  status        AssignmentStatus @default(proposed)
+  quantity      Decimal?         @db.Decimal(10, 2)
+  respondedAt   DateTime?        @map("responded_at") @db.Timestamptz(3)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  item       Item  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  user       User? @relation("assignee", fields: [userId], references: [id], onDelete: Cascade)
+  proposedBy User  @relation("proposer", fields: [proposedById], references: [id], onDelete: Restrict)
+
+  @@unique([itemId, userId])
+  @@index([userId, status])
+  @@map("assignments")
+}
+
+model AuditLog {
+  id        BigInt   @id @default(autoincrement())
+  eventId   String?  @map("event_id") @db.Uuid
+  actorId   String?  @map("actor_id") @db.Uuid
+  entity    String
+  entityId  String   @map("entity_id")
+  action    String
+  before    Json?
+  after     Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  event Event? @relation(fields: [eventId], references: [id], onDelete: SetNull)
+  actor User?  @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([eventId, createdAt])
+  @@index([entity, entityId])
+  @@map("audit_log")
+}
+
+/// Telegram повторяет update, если webhook ответил поздно: второй раз не обрабатываем.
+model ProcessedUpdate {
+  updateId   BigInt    @id @map("update_id")
+  claimedAt  DateTime  @default(now()) @map("claimed_at") @db.Timestamptz(3)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(3)
+
+  @@map("processed_updates")
+}

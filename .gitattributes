@@ -1,0 +1,3 @@
+# Prisma сверяет миграции по контрольной сумме: CRLF на Windows её ломает.
+* text=auto eol=lf
+*.pdf binary

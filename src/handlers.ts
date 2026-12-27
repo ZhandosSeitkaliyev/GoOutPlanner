@@ -1,0 +1,219 @@
+import { type Bot, type Context, GrammyError, type InlineKeyboard } from 'grammy';
+import type { Db } from './db.js';
+import { parseItems } from './parse.js';
+import * as planner from './planner.js';
+import { type Actor, UserError } from './planner.js';
+import { saveUser } from './users.js';
+import { eventList, finishQuestion, itemCard, removalQuestion, type View } from './views.js';
+
+export const COMMANDS = [
+  { command: 'new', description: 'Создать выезд' },
+  { command: 'add', description: 'Добавить вещи в список' },
+  { command: 'list', description: 'Что берём и кто ответственный' },
+  { command: 'finish', description: 'Завершить выезд' },
+  { command: 'help', description: 'Как пользоваться' },
+];
+
+const HELP_TEXT = [
+  'Я GoOutPlanner — помогаю собраться на выезд и не забыть, кто что берёт.',
+  '',
+  '/new Астровыезд — создать выезд',
+  '/add Плов — 8 порций — добавить вещь; можно сразу несколько, каждую с новой строки',
+  '/list — весь список: что никто не взял и что уже готово',
+  '/finish — завершить выезд',
+  '',
+  'Вещь считается взятой, только когда человек сам нажал «Беру».',
+].join('\n');
+
+// По тексту вопроса узнаём, на что отвечают: хранить состояние диалога не нужно.
+const ASK_TITLE = 'Как назовём выезд? Ответь на это сообщение.';
+const ASK_ITEMS = 'Что добавить? Ответь на это сообщение, каждая вещь — с новой строки.';
+
+/** Больше карточек за раз — уже спам в группе, вместо них показываем список. */
+const MAX_CARDS = 3;
+const MAX_ITEMS_PER_MESSAGE = 50;
+
+export function registerHandlers(bot: Bot, db: Db): void {
+  bot.use(async (ctx, next) => {
+    try {
+      await next();
+    } catch (error) {
+      if (!(error instanceof UserError)) throw error;
+      if (ctx.callbackQuery) await notify(ctx, error.message);
+      else await ctx.reply(error.message);
+    }
+  });
+
+  bot.command(['start', 'help'], async (ctx) => {
+    await getActor(ctx);
+    await ctx.reply(HELP_TEXT);
+  });
+
+  bot.command('new', async (ctx) => {
+    if (!ctx.match.trim()) return ask(ctx, ASK_TITLE);
+    return createEvent(ctx, ctx.match);
+  });
+
+  bot.command('add', async (ctx) => {
+    if (!ctx.match.trim()) return ask(ctx, ASK_ITEMS);
+    return addItems(ctx, ctx.match);
+  });
+
+  bot.command('list', async (ctx) => {
+    await sendList(ctx, (await getActor(ctx)).chatId);
+  });
+
+  bot.command('finish', async (ctx) => {
+    const { chatId } = await getActor(ctx);
+    const event = await planner.activeEvent(db, chatId);
+    if (!event) throw new UserError('Сейчас нет активного выезда.');
+    await send(ctx, finishQuestion(event));
+  });
+
+  bot.on('message:migrate_to_chat_id', async (ctx) => {
+    await planner.moveChat(db, ctx.chat.id, ctx.message.migrate_to_chat_id);
+  });
+
+  bot.on('message:text', async (ctx, next) => {
+    const question = ctx.message.reply_to_message;
+    if (question?.from?.id !== ctx.me.id) return next();
+    if (question.text === ASK_TITLE) return createEvent(ctx, ctx.message.text);
+    if (question.text === ASK_ITEMS) return addItems(ctx, ctx.message.text);
+    return next();
+  });
+
+  bot.callbackQuery(/^f:(yes|no):([0-9a-f-]{36})$/, async (ctx) => {
+    const [, answer, eventId = ''] = ctx.match;
+    if (answer === 'no') {
+      await edit(ctx, 'Хорошо, выезд продолжается.');
+      return notify(ctx);
+    }
+    const event = await planner.finishEvent(db, await getActor(ctx), eventId);
+    await edit(ctx, `🏁 «${event.title}» завершён. Новый выезд: /new`);
+    return notify(ctx);
+  });
+
+  // c — нажали в карточке вещи, l — в общем списке.
+  bot.callbackQuery(/^([cl]):([a-z]+):([0-9a-f-]{36})$/, async (ctx) => {
+    const [, place, action = '', itemId = ''] = ctx.match;
+    const actor = await getActor(ctx);
+    const notice = await runAction(action, actor, itemId);
+
+    if (place === 'l' && action === 'take') {
+      const { event, items } = await planner.getList(db, actor.chatId);
+      const view = eventList(event, items);
+      await edit(ctx, view.text, view.keyboard);
+      return notify(ctx, notice);
+    }
+
+    const item = await planner.getItem(db, actor.chatId, itemId);
+    if (!item) {
+      const text = action === 'remove' && notice ? notice : 'Этого пункта уже нет в списке';
+      if (place === 'c') await edit(ctx, text);
+      return notify(ctx, text);
+    }
+    if (place === 'l') {
+      await send(ctx, itemCard(item));
+    } else {
+      const view = action === 'ask' ? removalQuestion(item) : itemCard(item);
+      await edit(ctx, view.text, view.keyboard);
+    }
+    return notify(ctx, notice);
+  });
+
+  // Незнакомая кнопка (например, из старой версии): убираем «часики».
+  bot.on('callback_query:data', (ctx) => notify(ctx));
+
+  async function runAction(action: string, actor: Actor, itemId: string) {
+    switch (action) {
+      case 'take':
+        return planner.takeItem(db, actor, itemId);
+      case 'also':
+        return planner.takeItem(db, actor, itemId, { together: true });
+      case 'drop':
+        return planner.dropItem(db, actor, itemId);
+      case 'remove':
+        return planner.removeItem(db, actor, itemId);
+      case 'needed':
+      case 'bought':
+      case 'packed':
+      case 'ready':
+        return planner.setItemStatus(db, actor, itemId, action);
+      default:
+        return undefined; // ask, show, open — только показать
+    }
+  }
+
+  async function createEvent(ctx: Context, title: string) {
+    const event = await planner.createEvent(db, await getActor(ctx), title);
+    await ctx.reply(`🗓 Создан выезд «${event.title}».\n\nДобавляй вещи: /add Плов — 8 порций`);
+  }
+
+  async function addItems(ctx: Context, text: string) {
+    const actor = await getActor(ctx);
+    const parsed = parseItems(text);
+    if (parsed.length === 0) throw new UserError('Не вижу ни одной вещи. Пример: /add Плов — 8 порций');
+    if (parsed.length > MAX_ITEMS_PER_MESSAGE) {
+      throw new UserError(`За раз можно добавить до ${MAX_ITEMS_PER_MESSAGE} вещей.`);
+    }
+    const { added, duplicates } = await planner.addItems(db, actor, parsed);
+
+    if (duplicates.length > 0) await ctx.reply(`Уже есть в списке: ${duplicates.join(', ')}`.slice(0, 4000));
+    if (added.length > MAX_CARDS) return sendList(ctx, actor.chatId);
+    for (const itemId of added) {
+      const item = await planner.getItem(db, actor.chatId, itemId);
+      if (item) await send(ctx, itemCard(item));
+    }
+  }
+
+  async function sendList(ctx: Context, chatId: number) {
+    const { event, items } = await planner.getList(db, chatId);
+    await send(ctx, eventList(event, items));
+  }
+
+  async function getActor(ctx: Context): Promise<Actor> {
+    if (!ctx.chat || !ctx.from) throw new UserError('Эта команда работает только в чате.');
+    // Анонимный админ пишет от имени группы: непонятно, кто именно берёт вещь.
+    if (!ctx.callbackQuery && ctx.senderChat) {
+      throw new UserError('Не вижу, кто пишет. Отключи анонимность администратора и повтори.');
+    }
+    const user = await saveUser(db, ctx.from);
+    return { userId: user.id, chatId: ctx.chat.id };
+  }
+}
+
+async function ask(ctx: Context, question: string) {
+  await ctx.reply(question, {
+    reply_markup: { force_reply: true, selective: true },
+    reply_parameters: ctx.msgId ? { message_id: ctx.msgId, allow_sending_without_reply: true } : undefined,
+  });
+}
+
+async function send(ctx: Context, { text, keyboard }: View) {
+  await ctx.reply(text, { reply_markup: keyboard, link_preview_options: { is_disabled: true } });
+}
+
+async function edit(ctx: Context, text: string, keyboard?: InlineKeyboard) {
+  try {
+    await ctx.editMessageText(text, {
+      reply_markup: keyboard,
+      link_preview_options: { is_disabled: true },
+    });
+  } catch (error) {
+    // Нажали то, что уже отмечено: текст не изменился, это не ошибка.
+    if (!isTelegramError(error, 'message is not modified')) throw error;
+  }
+}
+
+async function notify(ctx: Context, text?: string) {
+  try {
+    await ctx.answerCallbackQuery(text ? { text: text.slice(0, 200) } : undefined);
+  } catch (error) {
+    // Ответ опоздал (Telegram ждёт недолго), но само действие уже выполнено.
+    if (!isTelegramError(error, 'query is too old')) throw error;
+  }
+}
+
+function isTelegramError(error: unknown, text: string): boolean {
+  return error instanceof GrammyError && error.description.includes(text);
+}
