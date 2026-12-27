@@ -26,6 +26,7 @@ Telegram-бот читает переписку группы, выделяет �
 | `npm test` | Тесты, нужна поднятая база; работают в отдельной базе `goout_test` |
 | `npm run typecheck` | Проверка типов |
 | `npm run db:deploy:supabase` | Применить миграции к рабочей базе (берёт `.env.supabase`) |
+| `npm run webhook:set -- https://gooutplanner.vercel.app` | Подключить prod-бота к серверу, обновить меню команд |
 
 Бот общий для `src/dev.ts` (polling) и `api/webhook.ts` (Vercel). `src/planner.ts` — все правила и запись
 в БД, `src/handlers.ts` — команды и кнопки, `src/views.ts` — тексты и клавиатуры, `src/parse.ts` — разбор `/add`.
@@ -38,7 +39,8 @@ AI-разбор тоже должен менять данные только ч�
 | GitHub | https://github.com/ZhandosSeitkaliyev/GoOutPlanner, ветка `main`. Репозиторий **публичный**: никаких ключей, адресов баз и личных данных, в том числе в документации |
 | Vercel | проект `gooutplanner`, команда `zhandos-projects` (Hobby), Node 24.x, Git подключён: push в `main` = деплой |
 | Supabase | проект `GOP` (адрес — в `.env.supabase`), регион `eu-west-1`, PostgreSQL 17; схема применена |
-| Боты | dev — `@GoOutP_bot` (polling), prod (webhook) — ещё не создан |
+| Боты | prod — `@GoOutP_bot`, webhook на https://gooutplanner.vercel.app. Dev-бот для `npm run dev` ещё не создан |
+| Расписание | `/api/daily` раз в день: чистит старые `update_id` и не даёт Supabase заснуть |
 
 В том же аккаунте Vercel живёт **meet-time** — важный рабочий проект. Его не трогать;
 лимиты Hobby общие на все проекты, поэтому следить за расходом ресурсов.
@@ -61,6 +63,8 @@ AI-разбор тоже должен менять данные только ч�
 
 ## Грабли
 
+- Push в `main` сразу обновляет рабочего бота. Если менялась схема БД — сначала `npm run db:deploy:supabase`, потом push.
+- Переменные на Vercel заданы только для Production; после их изменения нужен новый деплой.
 - Vercel serverless: бот только через webhook, polling там не работает.
 - Один токен бота не может одновременно работать на webhook и polling — для локальной разработки отдельный dev-бот.
 - Telegram повторно шлёт update, если webhook ответил не вовремя (долгий запрос к LLM) — обрабатывать идемпотентно по `update_id`.
