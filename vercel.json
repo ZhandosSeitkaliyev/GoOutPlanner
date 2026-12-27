@@ -3,7 +3,7 @@
   "outputDirectory": "public",
   "regions": ["dub1"],
   "functions": {
-    "api/*.ts": { "maxDuration": 30, "includeFiles": "certs/**" }
+    "api/*.ts": { "maxDuration": 60, "includeFiles": "certs/**" }
   },
   "crons": [{ "path": "/api/daily", "schedule": "0 3 * * *" }]
 }

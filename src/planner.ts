@@ -5,12 +5,12 @@ import { MAX_TITLE, type ParsedItem } from './parse.js';
 /** Отказ, который нужно показать человеку. Это не сбой: повторять update не надо. */
 export class UserError extends Error {}
 
-type Tx = Prisma.TransactionClient;
+export type Tx = Prisma.TransactionClient;
 
-const itemInclude = {
+export const itemInclude = {
   event: true,
   assignments: {
-    where: { status: 'confirmed' },
+    where: { status: { in: ['confirmed', 'proposed'] } },
     include: { user: true },
     orderBy: { respondedAt: 'asc' },
   },
@@ -31,7 +31,7 @@ export function activeEvent(db: Db | Tx, chatId: number) {
   });
 }
 
-async function requireEvent(db: Db | Tx, chatId: number) {
+export async function requireEvent(db: Db | Tx, chatId: number) {
   const event = await activeEvent(db, chatId);
   if (!event) throw new UserError('Сейчас нет активного выезда. Создай его: /new Название');
   return event;
@@ -124,29 +124,23 @@ export async function getList(db: Db, chatId: number) {
 export function takeItem(db: Db, actor: Actor, itemId: string, { together = false } = {}) {
   return changeItem(db, actor, itemId, async (tx, item) => {
     if (isAssigned(item, actor.userId)) return 'Это уже за тобой';
-    if (item.assignments.length > 0 && !together) return `Уже берёт ${assigneeNames(item)}`;
-
-    const confirmation = { status: 'confirmed', respondedAt: new Date() } as const;
-    await tx.assignment.upsert({
-      where: { itemId_userId: { itemId, userId: actor.userId } },
-      create: { itemId, userId: actor.userId, proposedById: actor.userId, ...confirmation },
-      update: confirmation,
-    });
-    await join(tx, item.eventId, actor.userId);
-    await audit(tx, item.eventId, actor, 'item', itemId, 'taken');
+    if (confirmed(item).length > 0 && !together) return `Уже берёт ${assigneeNames(item)}`;
+    await confirmAssignment(tx, actor, item);
     return `Записал за тобой: ${item.title}`;
   });
 }
 
 export function dropItem(db: Db, actor: Actor, itemId: string) {
   return changeItem(db, actor, itemId, async (tx, item) => {
-    if (!isAssigned(item, actor.userId)) return 'Эта вещь и так не за тобой';
+    const mine = item.assignments.find((a) => a.userId === actor.userId);
+    if (!mine) return 'Эта вещь и так не за тобой';
     await tx.assignment.update({
       where: { itemId_userId: { itemId, userId: actor.userId } },
       data: { status: 'declined', respondedAt: new Date() },
     });
     // Ушёл последний ответственный — купленное или упакованное им в план больше не засчитываем.
-    if (item.assignments.length === 1 && item.status !== 'needed') {
+    const wasLast = mine.status === 'confirmed' && confirmed(item).length === 1;
+    if (wasLast && item.status !== 'needed') {
       await tx.item.update({ where: { id: itemId }, data: { status: 'needed' } });
     }
     await audit(tx, item.eventId, actor, 'item', itemId, 'dropped', { status: item.status });
@@ -173,7 +167,7 @@ export function removeItem(db: Db, actor: Actor, itemId: string) {
     await audit(tx, item.eventId, actor, 'item', itemId, 'removed', {
       title: item.title,
       status: item.status,
-      assignees: item.assignments.map((a) => a.userId),
+      assignees: confirmed(item).map((a) => a.userId),
     });
     return `Убрано: ${item.title}`;
   });
@@ -191,12 +185,52 @@ export function personName(user: { firstName: string; lastName: string | null })
   return [user.firstName, user.lastName].filter(Boolean).join(' ');
 }
 
+/** Кто сам подтвердил, что берёт. Только они считаются ответственными. */
+export function confirmed(item: ItemView) {
+  return item.assignments.filter((a) => a.status === 'confirmed');
+}
+
+/** Кого назвали другие или AI: пока не ответил, вещь остаётся «никто не взял». */
+export function proposed(item: ItemView) {
+  return item.assignments.filter((a) => a.status === 'proposed');
+}
+
 export function assigneeNames(item: ItemView): string {
-  return item.assignments.map((a) => (a.user ? personName(a.user) : a.candidateName)).join(', ');
+  return names(confirmed(item));
+}
+
+export function proposedNames(item: ItemView): string {
+  return names(proposed(item));
+}
+
+function names(assignments: ItemView['assignments']): string {
+  return assignments.map((a) => (a.user ? personName(a.user) : a.candidateName)).join(', ');
 }
 
 function isAssigned(item: ItemView, userId: string): boolean {
-  return item.assignments.some((a) => a.userId === userId);
+  return confirmed(item).some((a) => a.userId === userId);
+}
+
+export function sameName(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** Вызывать, только когда человек сам нажал кнопку. */
+export async function confirmAssignment(tx: Tx, actor: Actor, item: ItemView) {
+  const confirmation = { status: 'confirmed', respondedAt: new Date() } as const;
+  const { user } = await tx.assignment.upsert({
+    where: { itemId_userId: { itemId: item.id, userId: actor.userId } },
+    create: { itemId: item.id, userId: actor.userId, proposedById: actor.userId, ...confirmation },
+    update: confirmation,
+    include: { user: true },
+  });
+  // «Руслан» из переписки оказался этим пользователем: ждать ответа больше не от кого.
+  const answered = proposed(item).filter(
+    (a) => !a.userId && a.candidateName && user && sameName(a.candidateName, user.firstName),
+  );
+  await tx.assignment.deleteMany({ where: { id: { in: answered.map((a) => a.id) } } });
+  await join(tx, item.eventId, actor.userId);
+  await audit(tx, item.eventId, actor, 'item', item.id, 'taken');
 }
 
 /** Блокирует пункт на время изменения: одновременные нажатия выполняются по очереди. */
@@ -218,7 +252,7 @@ function changeItem(
   });
 }
 
-async function join(tx: Tx, eventId: string, userId: string) {
+export async function join(tx: Tx, eventId: string, userId: string) {
   await tx.participant.upsert({
     where: { eventId_userId: { eventId, userId } },
     create: { eventId, userId },
@@ -226,7 +260,7 @@ async function join(tx: Tx, eventId: string, userId: string) {
   });
 }
 
-async function audit(
+export async function audit(
   tx: Tx,
   eventId: string,
   actor: Actor,

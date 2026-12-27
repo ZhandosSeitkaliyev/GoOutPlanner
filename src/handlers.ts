@@ -1,15 +1,34 @@
 import { type Bot, type Context, GrammyError, type InlineKeyboard } from 'grammy';
+import type { Message, User as TelegramUser } from 'grammy/types';
 import type { Db } from './db.js';
+import { LlmError, type MessageParser } from './llm.js';
 import { parseItems } from './parse.js';
 import * as planner from './planner.js';
-import { type Actor, UserError } from './planner.js';
+import { type Actor, personName, UserError } from './planner.js';
+import * as suggestions from './suggestions.js';
 import { saveUser } from './users.js';
-import { eventList, finishQuestion, itemCard, removalQuestion, type View } from './views.js';
+import {
+  eventList,
+  finishQuestion,
+  itemCard,
+  removalQuestion,
+  suggestionList,
+  type View,
+} from './views.js';
+
+export interface Services {
+  db: Db;
+  /** Нет ключа OpenRouter — нет разбора; остальной бот работает как обычно. */
+  parseMessage?: MessageParser;
+  /** Выполнить задачу после ответа Telegram: разбор идёт дольше, чем он готов ждать. */
+  background: (task: Promise<void>) => void;
+}
 
 export const COMMANDS = [
   { command: 'new', description: 'Создать выезд' },
   { command: 'add', description: 'Добавить вещи в список' },
   { command: 'list', description: 'Что берём и кто ответственный' },
+  { command: 'parse', description: 'Найти вещи в сообщении с помощью AI' },
   { command: 'finish', description: 'Завершить выезд' },
   { command: 'help', description: 'Как пользоваться' },
 ];
@@ -20,9 +39,13 @@ const HELP_TEXT = [
   '/new Астровыезд — создать выезд',
   '/add Плов — 8 порций — добавить вещь; можно сразу несколько, каждую с новой строки',
   '/list — весь список: что никто не взял и что уже готово',
+  '/parse — ответь так на сообщение, и AI найдёт в нём вещи и кто их берёт',
   '/finish — завершить выезд',
   '',
-  'Вещь считается взятой, только когда человек сам нажал «Беру».',
+  'Вещь считается взятой, только когда человек сам нажал кнопку.',
+  '',
+  'Про AI: текст сообщения, на которое ответили /parse, уходит внешнему сервису OpenRouter, ' +
+    'и бесплатные модели могут на нём обучаться. Остальную переписку бот никуда не отправляет.',
 ].join('\n');
 
 // По тексту вопроса узнаём, на что отвечают: хранить состояние диалога не нужно.
@@ -33,7 +56,7 @@ const ASK_ITEMS = 'Что добавить? Ответь на это сообщ�
 const MAX_CARDS = 3;
 const MAX_ITEMS_PER_MESSAGE = 50;
 
-export function registerHandlers(bot: Bot, db: Db): void {
+export function registerHandlers(bot: Bot, { db, parseMessage, background }: Services): void {
   bot.use(async (ctx, next) => {
     try {
       await next();
@@ -61,6 +84,39 @@ export function registerHandlers(bot: Bot, db: Db): void {
 
   bot.command('list', async (ctx) => {
     await sendList(ctx, (await getActor(ctx)).chatId);
+  });
+
+  bot.command('parse', async (ctx) => {
+    const actor = await getActor(ctx);
+    if (!parseMessage) throw new UserError('AI-разбор не настроен. Добавь вещи сам: /add');
+    const source = await getSource(ctx, ctx.match, actor);
+    const event = await planner.requireEvent(db, actor.chatId);
+    const progress = await ctx.reply('🤖 Разбираю… Обычно это до 20 секунд.', {
+      reply_parameters: replyTo(source.messageId),
+    });
+
+    const show = ({ text, keyboard }: { text: string; keyboard?: InlineKeyboard }) =>
+      ctx.api.editMessageText(actor.chatId, progress.message_id, text, {
+        reply_markup: keyboard,
+        link_preview_options: { is_disabled: true },
+      });
+    const parse = async () => {
+      const result = await parseMessage(source.text);
+      const { batchId, saved, known } = await suggestions.saveSuggestions(db, actor, event.id, result, source);
+      if (saved > 0) {
+        await show(suggestionList(await suggestions.getBatch(db, actor.chatId, batchId), known));
+      } else {
+        await show({
+          text: known.length > 0 ? `🤖 Это уже есть в списке: ${known.join(', ')}` : '🤖 Вещей в этом сообщении не нашёл.',
+        });
+      }
+    };
+    background(
+      parse()
+        .catch((error) => show({ text: explainFailure(error) }))
+        .then(() => undefined)
+        .catch((error) => console.error('Не удалось показать результат разбора:', error)),
+    );
   });
 
   bot.command('finish', async (ctx) => {
@@ -121,6 +177,31 @@ export function registerHandlers(bot: Bot, db: Db): void {
     return notify(ctx, notice);
   });
 
+  bot.callbackQuery(/^s:(add|no|take|all|none):([0-9a-f-]{36})$/, async (ctx) => {
+    const [, action = '', id = ''] = ctx.match;
+    const actor = await getActor(ctx);
+    const whole = action === 'all' || action === 'none';
+    const suggestion = whole ? null : await suggestions.getSuggestion(db, actor.chatId, id);
+    if (!whole && !suggestion) return notify(ctx, 'Этого предложения уже нет');
+
+    let notice: string;
+    if (action === 'take') {
+      notice = suggestion?.itemId
+        ? await planner.takeItem(db, actor, suggestion.itemId)
+        : 'Этого пункта уже нет в списке';
+    } else {
+      const decision = action === 'add' || action === 'all' ? 'apply' : 'dismiss';
+      notice = await suggestions.decide(db, actor, whole ? { batchId: id } : { id }, decision);
+    }
+
+    const batch = await suggestions.getBatch(db, actor.chatId, suggestion?.batchId ?? id);
+    if (batch.length > 0) {
+      const view = suggestionList(batch);
+      await edit(ctx, view.text, view.keyboard);
+    }
+    return notify(ctx, notice);
+  });
+
   // Незнакомая кнопка (например, из старой версии): убираем «часики».
   bot.on('callback_query:data', (ctx) => notify(ctx));
 
@@ -171,6 +252,34 @@ export function registerHandlers(bot: Bot, db: Db): void {
     await send(ctx, eventList(event, items));
   }
 
+  /** Что разбирать: текст после команды или сообщение, на которое ответили. */
+  async function getSource(ctx: Context, typed: string, actor: Actor): Promise<suggestions.Source> {
+    if (typed.trim() && ctx.from) {
+      const name = [ctx.from.first_name, ctx.from.last_name].filter(Boolean).join(' ');
+      return { text: typed.trim(), messageId: ctx.msgId, author: { userId: actor.userId, name } };
+    }
+    const message = ctx.message?.reply_to_message;
+    // Человек мог выделить только часть сообщения.
+    const text = (ctx.message?.quote?.text ?? message?.text ?? message?.caption)?.trim();
+    if (!message || !text) {
+      throw new UserError('Ответь командой /parse на сообщение с текстом, и я найду в нём вещи.');
+    }
+    if (message.from?.id === ctx.me.id) throw new UserError('Это моё сообщение. Ответь /parse на сообщение человека.');
+    return { text, messageId: message.message_id, author: await getAuthor(message) };
+  }
+
+  async function getAuthor(message: Message): Promise<suggestions.Source['author']> {
+    const origin = message.forward_origin;
+    if (origin?.type === 'hidden_user') return { name: origin.sender_user_name };
+    let user: TelegramUser | undefined;
+    if (origin?.type === 'user') user = origin.sender_user;
+    // Канал или анонимный админ: «я возьму» не к кому отнести.
+    else if (!origin && !message.sender_chat) user = message.from;
+    if (!user || user.is_bot) return undefined;
+    const saved = await saveUser(db, user);
+    return { userId: saved.id, name: personName(saved) };
+  }
+
   async function getActor(ctx: Context): Promise<Actor> {
     if (!ctx.chat || !ctx.from) throw new UserError('Эта команда работает только в чате.');
     // Анонимный админ пишет от имени группы: непонятно, кто именно берёт вещь.
@@ -185,8 +294,23 @@ export function registerHandlers(bot: Bot, db: Db): void {
 async function ask(ctx: Context, question: string) {
   await ctx.reply(question, {
     reply_markup: { force_reply: true, selective: true },
-    reply_parameters: ctx.msgId ? { message_id: ctx.msgId, allow_sending_without_reply: true } : undefined,
+    reply_parameters: replyTo(ctx.msgId),
   });
+}
+
+function replyTo(messageId?: number) {
+  return messageId ? { message_id: messageId, allow_sending_without_reply: true } : undefined;
+}
+
+function explainFailure(error: unknown): string {
+  if (error instanceof UserError) return error.message;
+  console.error('Разбор не удался:', error);
+  const manual = 'Добавь вещи сам: /add';
+  if (error instanceof LlmError) {
+    if (error.reason === 'quota') return `🤖 На сегодня бесплатные запросы к AI закончились. ${manual}`;
+    if (error.reason === 'busy') return `🤖 AI сейчас перегружен. Попробуй через пару минут. ${manual}`;
+  }
+  return `🤖 Не получилось разобрать сообщение. ${manual}`;
 }
 
 async function send(ctx: Context, { text, keyboard }: View) {

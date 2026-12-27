@@ -3,6 +3,7 @@ import type { BotConfig, Context } from 'grammy';
 import type { InlineKeyboardButton, Message, Update } from 'grammy/types';
 import { createBot } from '../src/bot.js';
 import { createDb } from '../src/db.js';
+import { LlmError, type Mention, type MessageParser } from '../src/llm.js';
 import { TEST_DATABASE_URL } from './test-db.js';
 
 type BotInfo = NonNullable<BotConfig<Context>['botInfo']>;
@@ -16,9 +17,10 @@ export interface Sent {
 }
 
 /** Бот без сети: исходящие вызовы Telegram API складываются в sent. */
-export function createTestBot({ failFirstCall = false } = {}) {
+export function createTestBot({ failFirstCall = false, parseMessage }: { failFirstCall?: boolean; parseMessage?: MessageParser } = {}) {
   const sent: Sent[] = [];
-  const bot = createBot('1:test', db, { botInfo });
+  const tasks: Promise<void>[] = [];
+  const bot = createBot('1:test', { db, parseMessage, background: (task) => tasks.push(task) }, { botInfo });
   let shouldFail = failFirstCall;
   bot.api.config.use(async (_prev, method, payload) => {
     if (shouldFail) {
@@ -26,16 +28,25 @@ export function createTestBot({ failFirstCall = false } = {}) {
       throw new Error('Telegram недоступен');
     }
     sent.push({ method, payload });
-    return { ok: true, result: true } as never;
+    return { ok: true, result: method === 'sendMessage' ? { message_id: 500 } : true } as never;
   });
-  return { bot, sent };
+  return { bot, sent, tasks };
 }
 
 export type Person = { id: number; name: string };
 
 /** Группа в Telegram: люди пишут и жмут кнопки, методы возвращают ответы бота. */
 export function createGroup() {
-  const { bot, sent } = createTestBot();
+  /** Что «ответит» AI на следующий /parse. */
+  const ai: { answer: Partial<Mention>[] | LlmError; asked: string[] } = { answer: [], asked: [] };
+  const { bot, sent, tasks } = createTestBot({
+    parseMessage: async (text) => {
+      ai.asked.push(text);
+      if (ai.answer instanceof LlmError) throw ai.answer;
+      const empty = { title: '', quantity: null, unit: null, who: 'nobody', person: null } as const;
+      return { model: 'test', mentions: ai.answer.map((mention) => ({ ...empty, ...mention })) };
+    },
+  });
   // Случайные id: файлы с тестами идут параллельно в одной базе.
   let chatId = -randomInt(1_000_000_000, 100_000_000_000);
   let updateId = randomInt(1_000_000_000, 200_000_000_000);
@@ -45,10 +56,12 @@ export function createGroup() {
   async function deliver(update: Omit<Update, 'update_id'>) {
     const before = sent.length;
     await bot.handleUpdate({ update_id: updateId++, ...update } as Update);
+    await Promise.all(tasks.splice(0));
     return sent.slice(before);
   }
 
   return {
+    ai,
     get chatId() {
       return chatId;
     },
@@ -66,6 +79,11 @@ export function createGroup() {
           ...extra,
         } as never,
       });
+    },
+    /** by отвечает /parse на сообщение author. */
+    parse(by: Person, author: Person, text: string, extra: Partial<Message> = {}) {
+      const original = { message_id: 7, date: 0, chat: chat(), from: from(author), text, ...extra };
+      return this.say(by, '/parse', { reply_to_message: original as never });
     },
     press(person: Person, button: string) {
       return deliver({

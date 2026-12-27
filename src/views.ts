@@ -1,6 +1,7 @@
 import { InlineKeyboard } from 'grammy';
 import type { Event, ItemStatus } from './generated/prisma/client.js';
-import { assigneeNames, type ItemView } from './planner.js';
+import { assigneeNames, confirmed, type ItemView, personName, proposed, proposedNames } from './planner.js';
+import type { Suggestion } from './suggestions.js';
 
 // Ограничения Telegram: 4096 символов в сообщении и 100 кнопок под ним.
 const MAX_TEXT = 4000;
@@ -21,10 +22,12 @@ export interface View {
 
 export function itemCard(item: ItemView): View {
   const { icon, label } = STATUS[item.status];
-  const taken = item.assignments.length > 0;
+  const taken = confirmed(item).length > 0;
+  const waiting = !taken && proposed(item).length > 0;
   const text = [
     itemTitle(item),
     taken ? `Берёт: ${assigneeNames(item)}` : '⚠️ Пока никто не взял',
+    ...(waiting ? [`❓ Ждём ответа: ${proposedNames(item)}`] : []),
     `${icon} ${label}`,
   ].join('\n');
 
@@ -38,6 +41,7 @@ export function itemCard(item: ItemView): View {
     keyboard.row().text('Тоже беру', `c:also:${item.id}`).text('Не смогу взять', `c:drop:${item.id}`);
   } else {
     keyboard.text('✋ Беру', `c:take:${item.id}`);
+    if (waiting) keyboard.text('Не смогу взять', `c:drop:${item.id}`);
   }
   keyboard.row().text('Убрать из списка', `c:ask:${item.id}`);
   return { text, keyboard };
@@ -53,14 +57,14 @@ export function removalQuestion(item: ItemView): View {
 }
 
 export function eventList(event: Event, items: ItemView[]): View {
-  const free = items.filter((item) => item.assignments.length === 0);
-  const taken = items.filter((item) => item.assignments.length > 0);
+  const free = items.filter((item) => confirmed(item).length === 0);
+  const taken = items.filter((item) => confirmed(item).length > 0);
   const ready = items.filter((item) => item.status === 'ready').length;
 
   const lines = [`🗓 ${event.title}`];
   if (items.length === 0) lines.push('', 'Список пуст. Добавь первое: /add Плов — 8 порций');
   else lines.push(`Готово ${ready} из ${items.length}`);
-  if (free.length > 0) lines.push('', '⚠️ Никто не взял:', ...free.map((item) => `• ${itemTitle(item)}`));
+  if (free.length > 0) lines.push('', '⚠️ Никто не взял:', ...free.map(freeLine));
   if (taken.length > 0) {
     lines.push('', 'Уже берут:');
     lines.push(...taken.map((i) => `${STATUS[i.status].icon} ${itemTitle(i)} — ${assigneeNames(i)}`));
@@ -70,7 +74,7 @@ export function eventList(event: Event, items: ItemView[]): View {
   const keyboard = new InlineKeyboard();
   [...free, ...taken].slice(0, MAX_BUTTONS).forEach((item, index) => {
     if (index > 0 && index % 2 === 0) keyboard.row();
-    const isFree = item.assignments.length === 0;
+    const isFree = confirmed(item).length === 0;
     const label = cut(`${isFree ? '✋ Беру:' : STATUS[item.status].icon} ${item.title}`, MAX_BUTTON_TEXT);
     keyboard.text(label, `l:${isFree ? 'take' : 'open'}:${item.id}`);
   });
@@ -86,7 +90,48 @@ export function finishQuestion(event: Event): View {
   };
 }
 
-function itemTitle(item: ItemView): string {
+function freeLine(item: ItemView): string {
+  const waiting = proposedNames(item);
+  return `• ${itemTitle(item)}${waiting && ` — ❓ ждём ответа: ${waiting}`}`;
+}
+
+/** Предложения AI из одного сообщения: до решения, после решения и кнопка «Беру». */
+export function suggestionList(suggestions: Suggestion[], known: string[] = []): View {
+  const pending = suggestions.filter((s) => s.state === 'shown');
+  const lines = [pending.length > 0 ? '🤖 Предлагаю добавить в список:' : '🤖 Разобрали:', ''];
+  lines.push(...suggestions.map(suggestionLine));
+  if (known.length > 0) lines.push('', `Уже в списке: ${known.join(', ')}`);
+  if (pending.length > 0) lines.push('', 'Добавлю только то, что подтвердите кнопкой.');
+
+  const keyboard = new InlineKeyboard();
+  for (const s of suggestions) {
+    if (s.state === 'shown') {
+      keyboard.text(cut(`✅ ${s.title}`, MAX_BUTTON_TEXT), `s:add:${s.id}`).text('✖️', `s:no:${s.id}`).row();
+    } else if (s.state === 'applied' && s.item && confirmed(s.item).length === 0) {
+      keyboard.text(cut(`✋ Беру: ${s.title}`, MAX_BUTTON_TEXT), `s:take:${s.id}`).row();
+    }
+  }
+  const batchId = suggestions[0]?.batchId;
+  if (pending.length > 1) {
+    keyboard.text('Добавить всё', `s:all:${batchId}`).text('Ничего не надо', `s:none:${batchId}`);
+  }
+  return { text: fitLines(lines), keyboard };
+}
+
+function suggestionLine(s: Suggestion): string {
+  if (s.state === 'dismissed') return `✖️ ${s.title}`;
+  if (s.state === 'applied') {
+    if (!s.item) return `✖️ ${s.title} — убрано из списка`;
+    if (confirmed(s.item).length > 0) return `✅ ${itemTitle(s.item)} — берёт ${assigneeNames(s.item)}`;
+    const waiting = proposedNames(s.item);
+    return `✅ ${itemTitle(s.item)} — ${waiting ? `❓ ждём ответа: ${waiting}` : '⚠️ никто не взял'}`;
+  }
+  const person = s.assignee ? personName(s.assignee) : s.candidateName;
+  const title = s.item ? `${itemTitle(s.item)} (уже в списке)` : itemTitle(s);
+  return `• ${title}${person ? ` — берёт ${person}?` : ''}`;
+}
+
+function itemTitle(item: Pick<ItemView, 'title' | 'quantity' | 'unit'>): string {
   if (!item.quantity) return item.title;
   const quantity = item.quantity.toString().replace('.', ',');
   return `${item.title} — ${[quantity, item.unit].filter(Boolean).join(' ')}`;

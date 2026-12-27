@@ -3,10 +3,15 @@ import { createBot } from './bot.js';
 import { loadConfig } from './config.js';
 import { createDb } from './db.js';
 import { COMMANDS } from './handlers.js';
+import { parserFromConfig } from './llm.js';
 
 const config = loadConfig();
 const db = createDb(config.DATABASE_URL);
-const bot = createBot(config.BOT_TOKEN, db);
+const bot = createBot(config.BOT_TOKEN, {
+  db,
+  parseMessage: parserFromConfig(config),
+  background: (task) => void task,
+});
 
 // bot.start() молча снимает webhook, поэтому с токеном prod-бота запуск сломал бы прод.
 const webhook = await bot.api.getWebhookInfo();
