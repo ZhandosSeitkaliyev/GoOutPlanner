@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "verbatimModuleSyntax": true
   },
-  "include": ["src", "api", "tests", "prisma.config.ts", "vitest.config.ts"]
+  "include": ["src", "api", "tests", "scripts", "prisma.config.ts", "vitest.config.ts"]
 }

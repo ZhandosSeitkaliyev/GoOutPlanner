@@ -29,3 +29,10 @@ export async function finishUpdate(db: Db, updateId: number): Promise<void> {
 export async function releaseUpdate(db: Db, updateId: number): Promise<void> {
   await db.processedUpdate.deleteMany({ where: { updateId, finishedAt: null } });
 }
+
+/** Telegram хранит недоставленные update не дольше суток: старые id больше не пригодятся. */
+export async function forgetOldUpdates(db: Db): Promise<number> {
+  const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const { count } = await db.processedUpdate.deleteMany({ where: { claimedAt: { lt: weekAgo } } });
+  return count;
+}

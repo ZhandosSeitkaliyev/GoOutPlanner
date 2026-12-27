@@ -1,5 +1,6 @@
 import type { Update } from 'grammy/types';
 import { afterAll, beforeEach, expect, test } from 'vitest';
+import { forgetOldUpdates } from '../src/updates.js';
 import { createTestBot, db } from './helpers.js';
 
 // Больше 2^32: такие id у новых аккаунтов Telegram.
@@ -74,4 +75,17 @@ test('зависшую обработку можно забрать, свежу�
   });
   await bot.handleUpdate(startUpdate(1));
   expect(sent).toHaveLength(1);
+});
+
+test('старые update забываются, недавние остаются', async () => {
+  const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  await db.processedUpdate.createMany({
+    data: [
+      { updateId: 1, claimedAt: daysAgo(8) },
+      { updateId: 2, claimedAt: daysAgo(1) },
+    ],
+  });
+  await forgetOldUpdates(db);
+  const left = await db.processedUpdate.findMany({ where: { updateId: { in: [1, 2] } } });
+  expect(left.map((u) => u.updateId)).toEqual([2n]);
 });

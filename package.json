@@ -15,7 +15,8 @@
     "postinstall": "prisma generate",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/test.mjs run",
-    "db:deploy:supabase": "node --env-file=.env.supabase node_modules/prisma/build/index.js migrate deploy"
+    "db:deploy:supabase": "node --env-file=.env.supabase node_modules/prisma/build/index.js migrate deploy",
+    "webhook:set": "tsx --env-file=.env.supabase scripts/set-webhook.ts"
   },
   "dependencies": {
     "@prisma/adapter-pg": "7.10.1",
