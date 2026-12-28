@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, expect, test } from 'vitest';
 import { LlmError } from '../src/llm.js';
+import { forgetOldUsage, PARSES_PER_DAY, reserveParse } from '../src/usage.js';
 import { button, createGroup, db, type Person, texts } from './helpers.js';
 
 let group: ReturnType<typeof createGroup>;
@@ -18,6 +19,7 @@ beforeEach(async () => {
 });
 afterAll(async () => {
   await db.event.deleteMany({ where: { telegramChatId: { in: chatIds } } });
+  await db.aiUsage.deleteMany({ where: { chatId: { in: chatIds } } });
   await db.$disconnect();
 });
 
@@ -139,4 +141,42 @@ test('кнопки предложений из одной группы не де
   await other.press(ruslan, button(answer, '✅ Чай'));
   await other.press(ruslan, button(answer, 'Добавить всё'));
   expect(await items()).toEqual([]);
+});
+
+const used = async () =>
+  (await db.aiUsage.findFirst({ where: { chatId: group.chatId } }))?.count ?? 0;
+
+test('дневной лимит чата: сверх него AI не спрашиваем, другой чат не страдает', async () => {
+  const results = await Promise.all(
+    Array.from({ length: PARSES_PER_DAY + 5 }, () => reserveParse(db, group.chatId)),
+  );
+  expect(results.filter(Boolean)).toHaveLength(PARSES_PER_DAY);
+
+  const answer = texts(await group.parse(ali, ali, 'возьму чай'));
+  expect(answer).toMatch(/дневной лимит[\s\S]*\/add/);
+  expect(group.ai.asked).toEqual([]);
+
+  const other = createGroup();
+  chatIds.push(other.chatId);
+  await other.say(ali, '/new Поход');
+  await other.parse(ali, ali, 'возьму чай');
+  expect(other.ai.asked).toHaveLength(1);
+});
+
+test('неудачный разбор в лимит не засчитывается, удачный — засчитывается', async () => {
+  group.ai.answer = new LlmError('busy', 'тест');
+  await group.parse(ali, ali, '…');
+  expect(await used()).toBe(0);
+  group.ai.answer = [];
+  await group.parse(ali, ali, '…');
+  expect(await used()).toBe(1);
+});
+
+test('старые счётчики удаляются, сегодняшние остаются', async () => {
+  await reserveParse(db, group.chatId);
+  await db.aiUsage.create({
+    data: { chatId: group.chatId, day: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000), count: 3 },
+  });
+  await forgetOldUsage(db);
+  expect(await db.aiUsage.count({ where: { chatId: group.chatId } })).toBe(1);
 });

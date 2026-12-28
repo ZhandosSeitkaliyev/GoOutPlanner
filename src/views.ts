@@ -61,7 +61,8 @@ export function eventList(event: Event, items: ItemView[]): View {
   const taken = items.filter((item) => confirmed(item).length > 0);
   const ready = items.filter((item) => item.status === 'ready').length;
 
-  const lines = [`🗓 ${event.title}`];
+  const finished = event.status === 'archived';
+  const lines = [finished ? `🏁 ${event.title} — выезд завершён` : `🗓 ${event.title}`];
   if (items.length === 0) lines.push('', 'Список пуст. Добавь первое: /add Плов — 8 порций');
   else lines.push(`Готово ${ready} из ${items.length}`);
   if (free.length > 0) lines.push('', '⚠️ Никто не взял:', ...free.map(freeLine));
@@ -72,6 +73,7 @@ export function eventList(event: Event, items: ItemView[]): View {
   if (taken.length > 0) lines.push('', '⬜ нужно  🛒 куплено  🎒 упаковано  ✅ готово');
 
   const keyboard = new InlineKeyboard();
+  if (finished) return { text: fitLines(lines), keyboard };
   [...free, ...taken].slice(0, MAX_BUTTONS).forEach((item, index) => {
     if (index > 0 && index % 2 === 0) keyboard.row();
     const isFree = confirmed(item).length === 0;

@@ -112,12 +112,15 @@ export function getItem(db: Db, chatId: number, itemId: string): Promise<ItemVie
 
 export async function getList(db: Db, chatId: number) {
   const event = await requireEvent(db, chatId);
-  const items = await db.item.findMany({
-    where: { eventId: event.id },
+  return { event, items: await getEventItems(db, event.id) };
+}
+
+export function getEventItems(db: Db, eventId: string): Promise<ItemView[]> {
+  return db.item.findMany({
+    where: { eventId },
     include: itemInclude,
     orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
   });
-  return { event, items };
 }
 
 /** together — человек видел, что вещь уже кто-то берёт, и присоединяется осознанно. */

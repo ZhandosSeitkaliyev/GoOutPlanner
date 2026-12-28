@@ -6,6 +6,7 @@ import { parseItems } from './parse.js';
 import * as planner from './planner.js';
 import { type Actor, personName, UserError } from './planner.js';
 import * as suggestions from './suggestions.js';
+import { PARSES_PER_DAY, refundParse, reserveParse } from './usage.js';
 import { saveUser } from './users.js';
 import {
   eventList,
@@ -91,6 +92,11 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
     if (!parseMessage) throw new UserError('AI-разбор не настроен. Добавь вещи сам: /add');
     const source = await getSource(ctx, ctx.match, actor);
     const event = await planner.requireEvent(db, actor.chatId);
+    if (!(await reserveParse(db, actor.chatId))) {
+      throw new UserError(
+        `Сегодня в этом чате уже было ${PARSES_PER_DAY} AI-разборов, это дневной лимит. Завтра снова можно, а пока добавь вещи сам: /add`,
+      );
+    }
     const progress = await ctx.reply('🤖 Разбираю… Обычно это до 20 секунд.', {
       reply_parameters: replyTo(source.messageId),
     });
@@ -101,7 +107,10 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
         link_preview_options: { is_disabled: true },
       });
     const parse = async () => {
-      const result = await parseMessage(source.text);
+      const result = await parseMessage(source.text).catch(async (error) => {
+        await refundParse(db, actor.chatId);
+        throw error;
+      });
       const { batchId, saved, known } = await suggestions.saveSuggestions(db, actor, event.id, result, source);
       if (saved > 0) {
         await show(suggestionList(await suggestions.getBatch(db, actor.chatId, batchId), known));
@@ -155,20 +164,17 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
     const actor = await getActor(ctx);
     const notice = await runAction(action, actor, itemId);
 
-    if (place === 'l' && action === 'take') {
-      const { event, items } = await planner.getList(db, actor.chatId);
-      const view = eventList(event, items);
-      await edit(ctx, view.text, view.keyboard);
-      return notify(ctx, notice);
-    }
-
     const item = await planner.getItem(db, actor.chatId, itemId);
     if (!item) {
       const text = action === 'remove' && notice ? notice : 'Этого пункта уже нет в списке';
       if (place === 'c') await edit(ctx, text);
       return notify(ctx, text);
     }
-    if (place === 'l') {
+    if (place === 'l' && action === 'take') {
+      // Список того выезда, где лежит вещь: активным уже может быть другой.
+      const view = eventList(item.event, await planner.getEventItems(db, item.eventId));
+      await edit(ctx, view.text, view.keyboard);
+    } else if (place === 'l') {
       await send(ctx, itemCard(item));
     } else {
       const view = action === 'ask' ? removalQuestion(item) : itemCard(item);

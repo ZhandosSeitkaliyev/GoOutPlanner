@@ -102,6 +102,19 @@ test('второй активный выезд создать нельзя, по
   expect(texts(await group.say(ruslan, '/new Рыбалка'))).toMatch(/Создан выезд «Рыбалка»/);
 });
 
+test('кнопка в списке завершённого выезда не подменяет его новым', async () => {
+  await group.say(ali, '/add Чай');
+  const oldList = await group.say(ali, '/list');
+  await group.press(ali, button(await group.say(ali, '/finish'), 'Да'));
+  await group.say(ali, '/new Рыбалка');
+  await group.say(ali, '/add Удочка');
+
+  const after = await group.press(ali, button(oldList, 'Беру: Чай'));
+  expect(texts(after)).toMatch(/🏁 Астровыезд — выезд завершён[\s\S]*Чай[\s\S]*Этот выезд уже завершён/);
+  expect(texts(after)).not.toMatch(/Удочка/);
+  expect(after[0]?.payload.reply_markup.inline_keyboard.flat()).toEqual([]);
+});
+
 test('кнопки из одной группы не действуют в другой', async () => {
   const take = button(await group.say(ali, '/add Плов'), 'Беру');
   const other = createGroup();

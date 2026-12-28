@@ -209,6 +209,16 @@ model AiSuggestion {
   @@map("ai_suggestions")
 }
 
+/// Сколько раз чат сегодня запускал AI-разбор.
+model AiUsage {
+  chatId BigInt   @map("chat_id")
+  day    DateTime @db.Date
+  count  Int
+
+  @@id([chatId, day])
+  @@map("ai_usage")
+}
+
 model AuditLog {
   id        BigInt   @id @default(autoincrement())
   eventId   String?  @map("event_id") @db.Uuid
