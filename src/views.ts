@@ -1,4 +1,5 @@
 import { InlineKeyboard } from 'grammy';
+import { formatWhen } from './dates.js';
 import type { Event, ItemStatus } from './generated/prisma/client.js';
 import { assigneeNames, confirmed, type ItemView, personName, proposed, proposedNames } from './planner.js';
 import type { Suggestion } from './suggestions.js';
@@ -9,7 +10,7 @@ const MAX_TEXT = 4000;
 export const MAX_BUTTONS = 90;
 export const MAX_BUTTON_TEXT = 40;
 
-const STATUS: Record<ItemStatus, { icon: string; label: string }> = {
+export const STATUS: Record<ItemStatus, { icon: string; label: string }> = {
   needed: { icon: '⬜', label: 'Нужно' },
   bought: { icon: '🛒', label: 'Куплено' },
   packed: { icon: '🎒', label: 'Упаковано' },
@@ -58,7 +59,7 @@ export function eventList(event: Event, items: ItemView[]): View {
   const ready = items.filter((item) => item.status === 'ready').length;
 
   const finished = event.status === 'archived';
-  const lines = [finished ? `🏁 ${event.title} — выезд завершён` : `🗓 ${event.title}`];
+  const lines = [finished ? `🏁 ${event.title} — выезд завершён` : `🗓 ${event.title}${eventDate(event)}`];
   if (items.length === 0) lines.push('', 'Список пуст. Добавь первое: /add Плов — 8 порций');
   else lines.push(`Готово ${ready} из ${items.length}`);
   if (free.length > 0) lines.push('', '⚠️ Никто не взял:', ...free.map(freeLine));
@@ -86,6 +87,10 @@ export function finishQuestion(event: Event): View {
       .text('Да, завершить', `f:yes:${event.id}`)
       .text('Нет', `f:no:${event.id}`),
   };
+}
+
+function eventDate({ startsAt, hasStartTime }: Event): string {
+  return startsAt ? ` — ${formatWhen({ startsAt, hasTime: hasStartTime }, new Date())}` : '';
 }
 
 function freeLine(item: ItemView): string {
@@ -129,7 +134,7 @@ function suggestionLine(s: Suggestion): string {
   return `• ${title}${person ? ` — берёт ${person}?` : ''}`;
 }
 
-function itemTitle(item: Pick<ItemView, 'title' | 'quantity' | 'unit'>): string {
+export function itemTitle(item: Pick<ItemView, 'title' | 'quantity' | 'unit'>): string {
   if (!item.quantity) return item.title;
   const quantity = item.quantity.toString().replace('.', ',');
   return `${item.title} — ${[quantity, item.unit].filter(Boolean).join(' ')}`;

@@ -103,16 +103,20 @@ model Event {
   activity       ActivityType @default(other)
   status         EventStatus  @default(active)
   startsAt       DateTime?    @map("starts_at") @db.Timestamptz(3)
+  /// false — известен только день, время в starts_at не показывать.
+  hasStartTime   Boolean      @default(false) @map("has_start_time")
+  remindersMuted Boolean      @default(false) @map("reminders_muted")
   location       String?
   createdById    String       @map("created_by_id") @db.Uuid
   createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  createdBy    User           @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdBy    User            @relation(fields: [createdById], references: [id], onDelete: Restrict)
   participants Participant[]
   items        Item[]
   suggestions  AiSuggestion[]
   expenses     Expense[]
+  reminders    EventReminder[]
   settlements  Settlement[]
   auditEntries AuditLog[]
 
@@ -263,6 +267,18 @@ model Settlement {
 
   @@index([eventId])
   @@map("settlements")
+}
+
+/// Отправленные напоминания: повторный запуск расписания не пришлёт то же самое второй раз.
+model EventReminder {
+  eventId    String   @map("event_id") @db.Uuid
+  daysBefore Int      @map("days_before")
+  sentAt     DateTime @default(now()) @map("sent_at") @db.Timestamptz(3)
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@id([eventId, daysBefore])
+  @@map("event_reminders")
 }
 
 /// Сколько раз чат сегодня запускал AI-разбор.

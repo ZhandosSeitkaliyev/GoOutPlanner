@@ -4,6 +4,7 @@ import type { InlineKeyboardButton, Message, Update } from 'grammy/types';
 import { createBot } from '../src/bot.js';
 import { createDb } from '../src/db.js';
 import { LlmError, type Mention, type MessageParser } from '../src/llm.js';
+import { sendReminders } from '../src/reminders.js';
 import { TEST_DATABASE_URL } from './test-db.js';
 
 type BotInfo = NonNullable<BotConfig<Context>['botInfo']>;
@@ -15,6 +16,8 @@ export interface Sent {
   method: string;
   payload: Record<string, any>;
 }
+
+const failures = new Map<number, Error>();
 
 /** Бот без сети: исходящие вызовы Telegram API складываются в sent. */
 export function createTestBot({ failFirstCall = false, parseMessage }: { failFirstCall?: boolean; parseMessage?: MessageParser } = {}) {
@@ -28,6 +31,11 @@ export function createTestBot({ failFirstCall = false, parseMessage }: { failFir
       throw new Error('Telegram недоступен');
     }
     checkTelegramLimits(payload);
+    const failure = failures.get((payload as any).chat_id);
+    if (failure) {
+      failures.delete((payload as any).chat_id);
+      throw failure;
+    }
     sent.push({ method, payload });
     return { ok: true, result: method === 'sendMessage' ? { message_id: 500 } : true } as never;
   });
@@ -75,6 +83,16 @@ export function createGroup() {
 
   return {
     ai,
+    /** Запуск ежедневного расписания в указанный момент; возвращает сообщения этой группе. */
+    async remind(now: Date) {
+      const before = sent.length;
+      const result = await sendReminders(db, bot.api, now);
+      return { result, messages: sent.slice(before).filter((m) => m.payload.chat_id === chatId) };
+    },
+    /** Следующий вызов Telegram с этим чатом вернёт ошибку. */
+    failNext(error: Error) {
+      failures.set(chatId, error);
+    },
     get chatId() {
       return chatId;
     },
@@ -98,14 +116,14 @@ export function createGroup() {
       const original = { message_id: 7, date: 0, chat: chat(), from: from(author), text, ...extra };
       return this.say(by, '/parse', { reply_to_message: original as never });
     },
-    press(person: Person, button: string) {
+    press(person: Person, button: string, extra: Partial<Message> = {}) {
       return deliver({
         callback_query: {
           id: '1',
           chat_instance: '1',
           from: from(person),
           data: button,
-          message: { message_id: 2, date: 1, chat: chat(), text: '…' },
+          message: { message_id: 2, date: 1, chat: chat(), text: '…', ...extra },
         } as never,
       });
     },

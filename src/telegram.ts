@@ -45,6 +45,14 @@ export async function edit(ctx: Context, text: string, keyboard?: InlineKeyboard
   }
 }
 
+export async function editKeyboard(ctx: Context, keyboard: InlineKeyboard) {
+  try {
+    await ctx.editMessageReplyMarkup({ reply_markup: keyboard });
+  } catch (error) {
+    if (!isTelegramError(error, 'message is not modified')) throw error;
+  }
+}
+
 export async function notify(ctx: Context, text?: string) {
   try {
     await ctx.answerCallbackQuery(text ? { text: text.slice(0, 200) } : undefined);

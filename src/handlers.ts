@@ -7,6 +7,7 @@ import { registerMoney } from './money-handlers.js';
 import { parseItems } from './parse.js';
 import * as planner from './planner.js';
 import { type Actor, personName, UserError } from './planner.js';
+import { registerReminders } from './reminder-handlers.js';
 import * as suggestions from './suggestions.js';
 import { ask, edit, getActor, notify, replyTo, send } from './telegram.js';
 import { PARSES_PER_DAY, refundParse, reserveParse } from './usage.js';
@@ -29,6 +30,7 @@ export interface Services {
 
 export const COMMANDS = [
   { command: 'new', description: 'Создать выезд' },
+  { command: 'when', description: 'Дата выезда и напоминания' },
   { command: 'add', description: 'Добавить вещи в список' },
   { command: 'list', description: 'Что берём и кто ответственный' },
   { command: 'parse', description: 'Найти вещи в сообщении с помощью AI' },
@@ -42,6 +44,7 @@ const HELP_TEXT = [
   'Я GoOutPlanner — помогаю собраться на выезд и не забыть, кто что берёт.',
   '',
   '/new Астровыезд — создать выезд',
+  '/when 15 января 18:00 — когда выезжаем; напомню, что ещё не собрано',
   '/add Плов — 8 порций — добавить вещь; можно сразу несколько, каждую с новой строки',
   '/list — весь список: что никто не взял и что уже готово',
   '/parse — ответь так на сообщение, и AI найдёт в нём вещи и кто их берёт',
@@ -77,6 +80,7 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
   });
 
   registerMoney(bot, db);
+  registerReminders(bot, db);
 
   bot.command(['start', 'help'], async (ctx) => {
     await getActor(db, ctx);
@@ -244,7 +248,7 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
 
   async function createEvent(ctx: Context, title: string) {
     const event = await planner.createEvent(db, await getActor(db, ctx), title);
-    await ctx.reply(`🗓 Создан выезд «${event.title}».\n\nДобавляй вещи: /add Плов — 8 порций`);
+    await ctx.reply(`🗓 Создан выезд «${event.title}».\n\nДобавляй вещи: /add Плов — 8 порций\nКогда выезжаем: /when 15 января 18:00 — и я напомню, что ещё не собрано`);
   }
 
   async function addItems(ctx: Context, text: string) {

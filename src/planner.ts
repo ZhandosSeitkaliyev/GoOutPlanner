@@ -264,7 +264,7 @@ export async function join(tx: Tx, eventId: string, userId: string) {
 }
 
 export async function audit(
-  tx: Tx,
+  tx: Db | Tx,
   eventId: string,
   actor: Actor,
   entity: string,
