@@ -27,10 +27,23 @@ export function createTestBot({ failFirstCall = false, parseMessage }: { failFir
       shouldFail = false;
       throw new Error('Telegram недоступен');
     }
+    checkTelegramLimits(payload);
     sent.push({ method, payload });
     return { ok: true, result: method === 'sendMessage' ? { message_id: 500 } : true } as never;
   });
   return { bot, sent, tasks };
+}
+
+/** То, что настоящий Telegram отклонил бы с ошибкой. */
+function checkTelegramLimits(payload: Record<string, any>) {
+  if (payload.text !== undefined && (payload.text.length === 0 || payload.text.length > 4096)) {
+    throw new Error(`Telegram не примет текст длиной ${payload.text.length}`);
+  }
+  const buttons: any[] = payload.reply_markup?.inline_keyboard?.flat() ?? [];
+  if (buttons.length > 100) throw new Error(`Слишком много кнопок: ${buttons.length}`);
+  for (const { text, callback_data } of buttons) {
+    if (!text || Buffer.byteLength(callback_data) > 64) throw new Error(`Плохая кнопка: ${text} ${callback_data}`);
+  }
 }
 
 export type Person = { id: number; name: string };
@@ -116,5 +129,5 @@ export function button(messages: Sent[], label: string): string {
 }
 
 export function texts(messages: Sent[]): string {
-  return messages.map((m) => m.payload.text ?? '').join('\n---\n');
+  return messages.map((m) => m.payload.text ?? '').join('\n---\n').replaceAll('\u00a0', ' ');
 }

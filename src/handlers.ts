@@ -1,11 +1,14 @@
-import { type Bot, type Context, GrammyError, type InlineKeyboard } from 'grammy';
+import type { Bot, Context, InlineKeyboard } from 'grammy';
 import type { Message, User as TelegramUser } from 'grammy/types';
 import type { Db } from './db.js';
 import { LlmError, type MessageParser } from './llm.js';
+import { hasExpenses } from './money.js';
+import { registerMoney } from './money-handlers.js';
 import { parseItems } from './parse.js';
 import * as planner from './planner.js';
 import { type Actor, personName, UserError } from './planner.js';
 import * as suggestions from './suggestions.js';
+import { ask, edit, getActor, notify, replyTo, send } from './telegram.js';
 import { PARSES_PER_DAY, refundParse, reserveParse } from './usage.js';
 import { saveUser } from './users.js';
 import {
@@ -14,7 +17,6 @@ import {
   itemCard,
   removalQuestion,
   suggestionList,
-  type View,
 } from './views.js';
 
 export interface Services {
@@ -30,6 +32,8 @@ export const COMMANDS = [
   { command: 'add', description: 'Добавить вещи в список' },
   { command: 'list', description: 'Что берём и кто ответственный' },
   { command: 'parse', description: 'Найти вещи в сообщении с помощью AI' },
+  { command: 'spent', description: 'Записать общую трату' },
+  { command: 'debts', description: 'Траты: кто кому сколько должен' },
   { command: 'finish', description: 'Завершить выезд' },
   { command: 'help', description: 'Как пользоваться' },
 ];
@@ -42,6 +46,10 @@ const HELP_TEXT = [
   '/list — весь список: что никто не взял и что уже готово',
   '/parse — ответь так на сообщение, и AI найдёт в нём вещи и кто их берёт',
   '/finish — завершить выезд',
+  '',
+  'Общие траты — отдельно от списка вещей:',
+  '/spent 12000 бензин — записать, что ты заплатил за всех',
+  '/debts — кто кому сколько должен; работает и после завершения выезда',
   '',
   'Вещь считается взятой, только когда человек сам нажал кнопку.',
   '',
@@ -68,8 +76,10 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
     }
   });
 
+  registerMoney(bot, db);
+
   bot.command(['start', 'help'], async (ctx) => {
-    await getActor(ctx);
+    await getActor(db, ctx);
     await ctx.reply(HELP_TEXT);
   });
 
@@ -84,11 +94,11 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
   });
 
   bot.command('list', async (ctx) => {
-    await sendList(ctx, (await getActor(ctx)).chatId);
+    await sendList(ctx, (await getActor(db, ctx)).chatId);
   });
 
   bot.command('parse', async (ctx) => {
-    const actor = await getActor(ctx);
+    const actor = await getActor(db, ctx);
     if (!parseMessage) throw new UserError('AI-разбор не настроен. Добавь вещи сам: /add');
     const source = await getSource(ctx, ctx.match, actor);
     const event = await planner.requireEvent(db, actor.chatId);
@@ -129,7 +139,7 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
   });
 
   bot.command('finish', async (ctx) => {
-    const { chatId } = await getActor(ctx);
+    const { chatId } = await getActor(db, ctx);
     const event = await planner.activeEvent(db, chatId);
     if (!event) throw new UserError('Сейчас нет активного выезда.');
     await send(ctx, finishQuestion(event));
@@ -153,15 +163,16 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
       await edit(ctx, 'Хорошо, выезд продолжается.');
       return notify(ctx);
     }
-    const event = await planner.finishEvent(db, await getActor(ctx), eventId);
-    await edit(ctx, `🏁 «${event.title}» завершён. Новый выезд: /new`);
+    const event = await planner.finishEvent(db, await getActor(db, ctx), eventId);
+    const money = (await hasExpenses(db, event.id)) ? '\nРассчитаться за общие траты: /debts' : '';
+    await edit(ctx, `🏁 «${event.title}» завершён. Новый выезд: /new${money}`);
     return notify(ctx);
   });
 
   // c — нажали в карточке вещи, l — в общем списке.
   bot.callbackQuery(/^([cl]):([a-z]+):([0-9a-f-]{36})$/, async (ctx) => {
     const [, place, action = '', itemId = ''] = ctx.match;
-    const actor = await getActor(ctx);
+    const actor = await getActor(db, ctx);
     const notice = await runAction(action, actor, itemId);
 
     const item = await planner.getItem(db, actor.chatId, itemId);
@@ -185,7 +196,7 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
 
   bot.callbackQuery(/^s:(add|no|take|all|none):([0-9a-f-]{36})$/, async (ctx) => {
     const [, action = '', id = ''] = ctx.match;
-    const actor = await getActor(ctx);
+    const actor = await getActor(db, ctx);
     const whole = action === 'all' || action === 'none';
     const suggestion = whole ? null : await suggestions.getSuggestion(db, actor.chatId, id);
     if (!whole && !suggestion) return notify(ctx, 'Этого предложения уже нет');
@@ -232,12 +243,12 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
   }
 
   async function createEvent(ctx: Context, title: string) {
-    const event = await planner.createEvent(db, await getActor(ctx), title);
+    const event = await planner.createEvent(db, await getActor(db, ctx), title);
     await ctx.reply(`🗓 Создан выезд «${event.title}».\n\nДобавляй вещи: /add Плов — 8 порций`);
   }
 
   async function addItems(ctx: Context, text: string) {
-    const actor = await getActor(ctx);
+    const actor = await getActor(db, ctx);
     const parsed = parseItems(text);
     if (parsed.length === 0) throw new UserError('Не вижу ни одной вещи. Пример: /add Плов — 8 порций');
     if (parsed.length > MAX_ITEMS_PER_MESSAGE) {
@@ -286,26 +297,7 @@ export function registerHandlers(bot: Bot, { db, parseMessage, background }: Ser
     return { userId: saved.id, name: personName(saved) };
   }
 
-  async function getActor(ctx: Context): Promise<Actor> {
-    if (!ctx.chat || !ctx.from) throw new UserError('Эта команда работает только в чате.');
-    // Анонимный админ пишет от имени группы: непонятно, кто именно берёт вещь.
-    if (!ctx.callbackQuery && ctx.senderChat) {
-      throw new UserError('Не вижу, кто пишет. Отключи анонимность администратора и повтори.');
-    }
-    const user = await saveUser(db, ctx.from);
-    return { userId: user.id, chatId: ctx.chat.id };
-  }
-}
 
-async function ask(ctx: Context, question: string) {
-  await ctx.reply(question, {
-    reply_markup: { force_reply: true, selective: true },
-    reply_parameters: replyTo(ctx.msgId),
-  });
-}
-
-function replyTo(messageId?: number) {
-  return messageId ? { message_id: messageId, allow_sending_without_reply: true } : undefined;
 }
 
 function explainFailure(error: unknown): string {
@@ -317,33 +309,4 @@ function explainFailure(error: unknown): string {
     if (error.reason === 'busy') return `🤖 AI сейчас перегружен. Попробуй через пару минут. ${manual}`;
   }
   return `🤖 Не получилось разобрать сообщение. ${manual}`;
-}
-
-async function send(ctx: Context, { text, keyboard }: View) {
-  await ctx.reply(text, { reply_markup: keyboard, link_preview_options: { is_disabled: true } });
-}
-
-async function edit(ctx: Context, text: string, keyboard?: InlineKeyboard) {
-  try {
-    await ctx.editMessageText(text, {
-      reply_markup: keyboard,
-      link_preview_options: { is_disabled: true },
-    });
-  } catch (error) {
-    // Нажали то, что уже отмечено: текст не изменился, это не ошибка.
-    if (!isTelegramError(error, 'message is not modified')) throw error;
-  }
-}
-
-async function notify(ctx: Context, text?: string) {
-  try {
-    await ctx.answerCallbackQuery(text ? { text: text.slice(0, 200) } : undefined);
-  } catch (error) {
-    // Ответ опоздал (Telegram ждёт недолго), но само действие уже выполнено.
-    if (!isTelegramError(error, 'query is too old')) throw error;
-  }
-}
-
-function isTelegramError(error: unknown, text: string): boolean {
-  return error instanceof GrammyError && error.description.includes(text);
 }

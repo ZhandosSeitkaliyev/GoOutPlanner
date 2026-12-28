@@ -2,11 +2,12 @@ import { InlineKeyboard } from 'grammy';
 import type { Event, ItemStatus } from './generated/prisma/client.js';
 import { assigneeNames, confirmed, type ItemView, personName, proposed, proposedNames } from './planner.js';
 import type { Suggestion } from './suggestions.js';
+import type { View } from './telegram.js';
 
 // Ограничения Telegram: 4096 символов в сообщении и 100 кнопок под ним.
 const MAX_TEXT = 4000;
-const MAX_BUTTONS = 90;
-const MAX_BUTTON_TEXT = 40;
+export const MAX_BUTTONS = 90;
+export const MAX_BUTTON_TEXT = 40;
 
 const STATUS: Record<ItemStatus, { icon: string; label: string }> = {
   needed: { icon: '⬜', label: 'Нужно' },
@@ -14,11 +15,6 @@ const STATUS: Record<ItemStatus, { icon: string; label: string }> = {
   packed: { icon: '🎒', label: 'Упаковано' },
   ready: { icon: '✅', label: 'Готово' },
 };
-
-export interface View {
-  text: string;
-  keyboard: InlineKeyboard;
-}
 
 export function itemCard(item: ItemView): View {
   const { icon, label } = STATUS[item.status];
@@ -139,12 +135,12 @@ function itemTitle(item: Pick<ItemView, 'title' | 'quantity' | 'unit'>): string 
   return `${item.title} — ${[quantity, item.unit].filter(Boolean).join(' ')}`;
 }
 
-function cut(text: string, max: number): string {
+export function cut(text: string, max: number): string {
   const chars = [...text];
   return chars.length <= max ? text : `${chars.slice(0, max - 1).join('')}…`;
 }
 
-function fitLines(lines: string[]): string {
+export function fitLines(lines: string[]): string {
   let text = '';
   for (const [index, line] of lines.entries()) {
     if (text.length + line.length > MAX_TEXT) return `${text}\n…и ещё строк: ${lines.length - index}`;
